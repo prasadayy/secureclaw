@@ -41,12 +41,22 @@ def verify_artifacts(manifest: dict, root: Path) -> tuple[bool,list[str]]:
     return not errors,errors
 
 class Registry:
-    def __init__(self,path: Path):
-        self.path=path
-        self.db=sqlite3.connect(path)
-        self.db.execute('CREATE TABLE IF NOT EXISTS approved (model_id TEXT PRIMARY KEY, manifest_digest TEXT NOT NULL, manifest TEXT NOT NULL)')
-        self.db.execute('CREATE TABLE IF NOT EXISTS revoked (model_id TEXT PRIMARY KEY, reason TEXT NOT NULL)')
+    def __init__(self, path: Path):
+        self.path = path
+        self.db = sqlite3.connect(
+            path,
+            check_same_thread=False
+        )
+        self.db.execute(
+            'CREATE TABLE IF NOT EXISTS approved (model_id TEXT PRIMARY KEY, manifest_digest TEXT NOT NULL, manifest TEXT NOT NULL)'
+        )
+        self.db.execute(
+            'CREATE TABLE IF NOT EXISTS revoked (model_id TEXT PRIMARY KEY, reason TEXT NOT NULL)'
+        )
         self.db.commit()
+    def close(self):
+        self.db.close()
+
     def approve(self,manifest:dict,public:Ed25519PublicKey,root:Path):
         if not verify_manifest(manifest,public): raise ValueError('invalid manifest signature')
         ok,errors=verify_artifacts(manifest,root)
@@ -98,31 +108,384 @@ class Identity:
             return Principal(data['agent_id'],data['model_id'],data['model_digest'],data['expires'])
         except (ValueError,KeyError,TypeError) as e:raise PermissionError('invalid token') from e
 
+class AuditError(RuntimeError):
+    """Audit integrity or storage failure."""
+
+
 class Audit:
-    """Hash-chained local evidence; anchor the head externally for tamper evidence."""
-    def __init__(self,path:Path):
-        self.path=path
-        path.parent.mkdir(parents=True,exist_ok=True)
-    def append(self,event:dict)->str:
-        prev='0'*64
-        if self.path.exists():
-            lines=self.path.read_text().splitlines()
-            if lines:prev=json.loads(lines[-1])['hash']
-        record={'ts':int(time.time()),'prev':prev,'event':event}
-        record['hash']=hashlib.sha256(canonical(record)).hexdigest()
-        with self.path.open('a') as f:
-            f.write(canonical(record).decode()+'\n');f.flush();os.fsync(f.fileno())
-        return record['hash']
-    def verify(self)->bool:
-        prev='0'*64
-        if not self.path.exists():return True
+    """Hash-chained local evidence with cooperative file locking."""
+
+    def __init__(self, path: Path):
+        self.path = Path(path)
+        self.path.parent.mkdir(
+            parents=True,
+            exist_ok=True
+        )
+
+    @staticmethod
+    def _unique_object(pairs):
+        result = {}
+
+        for key, value in pairs:
+            if key in result:
+                raise AuditError(
+                    "duplicate audit field"
+                )
+            result[key] = value
+
+        return result
+
+    @classmethod
+    def _verified_head(cls, file, visit=None):
+        previous = "0" * 64
+        file.seek(0)
+
+        for line in file:
+            if not line.endswith(b"\n"):
+                raise AuditError(
+                    "incomplete audit record"
+                )
+
+            record = json.loads(
+                line.decode("utf-8"),
+                object_pairs_hook=cls._unique_object
+            )
+
+            if not isinstance(record, dict):
+                raise AuditError(
+                    "invalid audit record"
+                )
+
+            if set(record) != {
+                "ts", "prev", "event", "hash"
+            }:
+                raise AuditError(
+                    "invalid audit fields"
+                )
+
+            if (
+                type(record["ts"]) is not int
+                or not isinstance(record["event"], dict)
+            ):
+                raise AuditError(
+                    "invalid audit record types"
+                )
+
+            stored_hash = record.pop("hash")
+
+            if (
+                not isinstance(stored_hash, str)
+                or len(stored_hash) != 64
+                or record["prev"] != previous
+            ):
+                raise AuditError(
+                    "invalid audit chain"
+                )
+
+            expected_hash = hashlib.sha256(
+                canonical(record)
+            ).hexdigest()
+
+            if not hmac.compare_digest(
+                expected_hash,
+                stored_hash
+            ):
+                raise AuditError(
+                    "audit hash mismatch"
+                )
+
+            if visit is not None:
+                visit(record["event"])
+
+            previous = stored_hash
+
+        return previous
+
+    def append(self, event: dict) -> str:
+        import fcntl
+
+        if not isinstance(event, dict):
+            raise AuditError(
+                "audit event must be an object"
+            )
+
         try:
-            for line in self.path.read_text().splitlines():
-                rec=json.loads(line);h=rec.pop('hash')
-                if rec['prev']!=prev or not hmac.compare_digest(hashlib.sha256(canonical(rec)).hexdigest(),h):return False
-                prev=h
+            with self.path.open("a+b") as file:
+                fcntl.flock(
+                    file.fileno(),
+                    fcntl.LOCK_EX
+                )
+
+                previous = self._verified_head(file)
+
+                record = {
+                    "ts": int(time.time()),
+                    "prev": previous,
+                    "event": event
+                }
+
+                record["hash"] = hashlib.sha256(
+                    canonical(record)
+                ).hexdigest()
+
+                data = canonical(record) + b"\n"
+
+                file.seek(0, os.SEEK_END)
+                file.write(data)
+                file.flush()
+                os.fsync(file.fileno())
+
+                return record["hash"]
+
+        except AuditError:
+            raise
+
+        except Exception as exc:
+            raise AuditError(
+                "audit append failed"
+            ) from exc
+
+    def verify(self) -> bool:
+        import fcntl
+
+        try:
+            with self.path.open("rb") as file:
+                fcntl.flock(
+                    file.fileno(),
+                    fcntl.LOCK_SH
+                )
+
+                self._verified_head(file)
+
+                return True
+
+        except FileNotFoundError:
             return True
-        except Exception:return False
+
+        except Exception:
+            return False
+
+
+    def reconcile_executions(self) -> dict:
+        """Inspect execution lifecycle evidence without modifying it.
+
+        Unmatched intents may represent active or interrupted
+        executions. This method does not determine their outcome.
+        """
+        import fcntl
+
+        intents = {}
+        results = set()
+        matched_results = set()
+        issues = []
+
+        identity_fields = (
+            "agent_id",
+            "model_id",
+            "model_digest",
+            "action",
+            "resource",
+            "workflow",
+            "session_id",
+            "supervisor",
+        )
+
+        def issue(code, execution_id=None):
+            issues.append({
+                "code": code,
+                "execution_id": execution_id,
+            })
+
+        def validate_metadata(event, execution_id, denied=False):
+            if any(field not in event for field in identity_fields):
+                issue("missing_execution_metadata", execution_id)
+                return False
+
+            for field in identity_fields:
+                value = event[field]
+
+                if field == "supervisor":
+                    valid = isinstance(value, dict) or (
+                        denied and value is None
+                    )
+                elif field in ("workflow", "session_id") and denied:
+                    valid = value is None or isinstance(value, str)
+                else:
+                    valid = isinstance(value, str)
+
+                    if valid and not denied:
+                        valid = bool(value.strip())
+
+                if not valid:
+                    issue("invalid_execution_metadata", execution_id)
+                    return False
+
+            return True
+
+        def validate_result(event, execution_id):
+            allowed = event.get("allowed")
+            executed = event.get("executed")
+            outcome = event.get("outcome")
+
+            if type(allowed) is not bool or type(executed) is not bool:
+                issue("invalid_result_boolean", execution_id)
+                return False
+
+            if allowed != (execution_id is not None):
+                issue("invalid_result_authorization", execution_id)
+                return False
+
+            if outcome not in (
+                "success",
+                "security_violation",
+                "operational_failure",
+            ):
+                issue("invalid_result_outcome", execution_id)
+                return False
+
+            if (
+                executed != (outcome == "success")
+                or (executed and not allowed)
+            ):
+                issue("inconsistent_result_outcome", execution_id)
+                return False
+
+            if not isinstance(event.get("reason"), str):
+                issue("invalid_result_reason", execution_id)
+                return False
+
+            if type(event.get("quarantined")) is not bool:
+                issue("invalid_result_quarantine", execution_id)
+                return False
+
+            return True
+
+        def visit(event):
+            kind = event.get("event")
+
+            if kind not in (
+                "execution_intent",
+                "execution_result",
+            ):
+                return
+
+            execution_id = event.get("execution_id")
+
+            # Denied results require validation even without an intent.
+            if (
+                kind == "execution_result"
+                and "execution_id" in event
+                and execution_id is None
+            ):
+                validate_metadata(event, execution_id, denied=True)
+                validate_result(event, execution_id)
+                return
+
+            if (
+                not isinstance(execution_id, str)
+                or len(execution_id) != 32
+                or any(
+                    char not in "0123456789abcdef"
+                    for char in execution_id
+                )
+            ):
+                issue("invalid_execution_id")
+                return
+
+            if any(
+                field not in event
+                for field in identity_fields
+            ):
+                issue(
+                    "missing_execution_metadata",
+                    execution_id,
+                )
+                return
+
+            metadata = {
+                field: event[field]
+                for field in identity_fields
+            }
+
+            if kind == "execution_intent":
+                if not validate_metadata(event, execution_id):
+                    return
+
+                if execution_id in intents:
+                    issue(
+                        "duplicate_intent",
+                        execution_id,
+                    )
+                    return
+
+                intents[execution_id] = metadata
+                return
+
+            if execution_id in results:
+                issue(
+                    "duplicate_result",
+                    execution_id,
+                )
+                return
+
+            results.add(execution_id)
+
+            if execution_id not in intents:
+                issue(
+                    "orphaned_result",
+                    execution_id,
+                )
+                return
+
+            if canonical(metadata) != canonical(
+                intents[execution_id]
+            ):
+                issue(
+                    "metadata_mismatch",
+                    execution_id,
+                )
+                return
+
+            if not validate_metadata(event, execution_id):
+                return
+
+            if not validate_result(event, execution_id):
+                return
+
+            matched_results.add(execution_id)
+
+        try:
+            with self.path.open("rb") as file:
+                fcntl.flock(
+                    file.fileno(),
+                    fcntl.LOCK_SH,
+                )
+
+                self._verified_head(file, visit=visit)
+
+        except Exception:
+            # Never expose partially verified evidence.
+            return {
+                "integrity_verified": False,
+                "complete": False,
+                "unmatched_intents": [],
+                "issues": [{
+                    "code": "audit_unavailable",
+                    "execution_id": None,
+                }],
+            }
+
+        unmatched = sorted(
+            set(intents) - matched_results
+        )
+
+        return {
+            "integrity_verified": True,
+            "complete": not unmatched and not issues,
+            "unmatched_intents": unmatched,
+            "issues": issues,
+        }
+
 
 class Policy:
     """Exact allowlist; caller cannot specify permissions or approval grants."""

@@ -5,11 +5,25 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from secureclaw.core import *
 from secureclaw.scanner import compare_artifacts
 
+_test_registries = []
+
+
+@pytest.fixture(autouse=True)
+def cleanup_test_registries():
+    try:
+        yield
+    finally:
+        while _test_registries:
+            _test_registries.pop().close()
+
+
 def setup(tmp_path):
     root=tmp_path/'models';root.mkdir();(root/'model.gguf').write_bytes(b'approved model')
     private=Ed25519PrivateKey.generate();public=private.public_key()
     manifest=sign_manifest({'model_id':'local-test','artifacts':{'model.gguf':digest(root/'model.gguf')}},private)
-    registry=Registry(tmp_path/'registry.sqlite');md=registry.approve(manifest,public,root)
+    registry=Registry(tmp_path/'registry.sqlite')
+    _test_registries.append(registry)
+    md=registry.approve(manifest,public,root)
     return root,private,public,manifest,registry,md
 
 def test_041_model_tamper(tmp_path):
