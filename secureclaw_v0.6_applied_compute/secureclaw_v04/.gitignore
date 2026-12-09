@@ -1,0 +1,42 @@
+.venv/
+__pycache__/
+.pytest_cache/
+*.pyc
+.secureclaw/
+*.gguf
+*.safetensors
+*.key
+
+# Generated Python package metadata
+*.egg-info/
+build/
+dist/
+.coverage
+htmlcov/
+
+# Local development backups
+*.backup
+*.before_*
+*.phase*
+*.failed
+*_backup/
+*_completed/
+
+# Development diagnostic reports
+phase*_review.txt
+phase*_diagnostics.txt
+phase*_source.txt
+
+# Local secrets and credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.p12
+*.pfx
+
+# Local databases and logs
+*.db
+*.sqlite
+*.sqlite3
+*.log
